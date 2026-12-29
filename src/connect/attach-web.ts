@@ -1,10 +1,10 @@
-/** Attach to an already running remote DSH web: resolve its port and launch token from the host's attach URL
- *  (with the token kept in the credential store or memory) or from the last `dsh web:` line in a configured remote
- *  log file. Nothing here launches or stops a remote process. */
+/** Attach to an already running remote DSH web: resolve its port and launch token from the host's attach URL,
+ *  the dsh_web URL file (~/.dsh/run/dsh-web.url), a configured remote log (including ~/.dsh/run/dsh-web.log), or
+ *  the last dsh web: line, validate the token with an HTTP probe, and never launch or stop a remote process. */
 import type { RemoteDeps, Store } from '../context.js'
 import { errors } from '../errors.js'
 import type { HostRuntime } from '../host-runtime.js'
-import { isUiUp } from '../remote-proc.js'
+import { isTokenAcceptedStatus, isTokenRejectedStatus, isUiUp, remoteHttpTokenStatus } from '../remote-proc.js'
 import { parseWebLine } from '../remote-web/resolve.js'
 import { attachModeOf } from '../settings.js'
 import { isLoopbackHost, isPid, messageOf, shellQuote } from '../util.js'
@@ -21,12 +21,121 @@ function failAttach(zh: string, en: string, technical: string): never {
   throw errors.attachFailed({ zh, en }, { technical })
 }
 
+/** Actionable error for a launch token the live remote rejected (401/403): usually a stale dsh_web/URL-file token after a restart. */
+export function throwAttachTokenRejected(context: {
+  status?: number | null
+  source?: string
+  port?: number | null
+}): never {
+  const status = isPid(Number(context.status)) ? String(context.status) : '401/403'
+  failAttach(
+    `远端 DSH 拒绝了附着的 launch token（HTTP ${status}）：token 可能已随远端实例重启或 token 轮换而过期。请重新获取当前 launch URL（例如从 dsh_web 管理的实例运行 dsh_web url，或读取当前的 ~/.dsh/run/dsh-web.url / dsh-web.log），更新附着配置后重试；remote-go 不会停止或重启已有实例。`,
+    `The existing remote DSH rejected the attach launch token (HTTP ${status}); the token is probably stale after a remote restart or token rotation. Re-read or re-enter the current launch URL (for example run dsh_web url for a dsh_web-managed instance, or read the current ~/.dsh/run/dsh-web.url / dsh-web.log) and retry. remote-go will not stop or restart the existing instance.`,
+    `reason=token-rejected status=${status} source=${context.source ?? 'unknown'} port=${context.port ?? 'unknown'}`,
+  )
+}
+
 function attachLogPath(runtime: HostRuntime): string {
   const raw = runtime.entry.attach?.logPath ?? ''
   const home = typeof runtime.facts?.home === 'string' ? runtime.facts.home.replace(/\/$/, '') : ''
   if (raw === '~') return home || raw
   if (raw.startsWith('~/')) return home ? `${home}/${raw.slice(2)}` : raw.slice(2)
   return raw
+}
+
+/** Read dsh_web's URL file as well as the configured log: dsh_web keeps a one-line URL file next to dsh-web.log. */
+export function buildAttachLogReadCommand(path: string): string {
+  return `set -u
+# remote-go: attach log read
+P=${shellQuote(path)}
+if [ -r "$P" ]; then
+  LINE=$(grep 'dsh web:' "$P" 2>/dev/null | tail -n 1 || true)
+  if [ -n "$LINE" ]; then printf 'FILE:%s\n' "$LINE"; fi
+  RAW=$(head -n 1 "$P" 2>/dev/null || true)
+  if [ -n "$RAW" ]; then printf 'RAW:%s\n' "$RAW"; fi
+fi
+D=$(dirname "$P")
+U="$D/dsh-web.url"
+if [ "$U" != "$P" ] && [ -r "$U" ]; then printf 'URLFILE:%s\n' "$(head -n 1 "$U" 2>/dev/null || true)"; fi`
+}
+
+function candidateFromLine(rawLine: string, path: string): AttachedWebTarget | null {
+  const text = rawLine.trim()
+  if (text === '') return null
+  const web = parseWebLine(text)
+  if (web !== null) {
+    if (!isLoopbackHost(web.host)) {
+      failAttach(
+        `远端日志里的地址不是回环地址（${web.host}），无法安全地经 SSH 隧道访问。`,
+        `The remote log advertised a non-loopback host (${web.host}); it cannot be reached safely through the SSH tunnel.`,
+        'reason=log-non-loopback',
+      )
+    }
+    if (!isPid(web.port) || web.port > 65535) {
+      failAttach(
+        '远端日志里的 dsh web: 行没有合法端口。',
+        'The dsh web: line in the remote log has no valid port.',
+        'reason=log-port',
+      )
+    }
+    if (!web.token) {
+      failAttach(
+        `远端日志 ${path} 中的地址不含 launch token，无法完成远端界面鉴权。`,
+        `The address in the remote log ${path} carries no launch token, so the remote UI cannot be authenticated.`,
+        'reason=token-missing',
+      )
+    }
+    return { port: web.port, token: web.token, source: 'log', urlHost: web.host }
+  }
+  if (!/^https?:\/\//i.test(text)) return null
+  let parsed: URL
+  try {
+    parsed = new URL(text)
+  } catch {
+    return null
+  }
+  if (parsed.protocol !== 'http:') return null
+  const host = parsed.hostname.replace(/^\[|\]$/g, '')
+  if (!isLoopbackHost(host)) {
+    failAttach(
+      `远端文件 ${path} 里的地址不是回环地址（${host}），无法安全地经 SSH 隧道访问。`,
+      `The URL in the remote file ${path} is not a loopback address (${host}); it cannot be reached safely through the SSH tunnel.`,
+      'reason=log-non-loopback',
+    )
+  }
+  const port = parsed.port ? Number(parsed.port) : 80
+  if (!isPid(port) || port > 65535) {
+    failAttach(
+      `远端文件 ${path} 里的 launch URL 没有合法端口。`,
+      `The launch URL in the remote file ${path} has no valid port.`,
+      'reason=log-port',
+    )
+  }
+  const token = parsed.searchParams.get('token') ?? ''
+  if (!token) {
+    failAttach(
+      `远端文件 ${path} 中的 launch URL 不含 token，无法完成远端界面鉴权。`,
+      `The launch URL in the remote file ${path} carries no token, so the remote UI cannot be authenticated.`,
+      'reason=token-missing',
+    )
+  }
+  return { port, token, source: 'log', urlHost: host }
+}
+
+export function parseAttachCandidates(stdout: unknown, path: string): AttachedWebTarget[] {
+  const candidates: AttachedWebTarget[] = []
+  const seen = new Set<string>()
+  for (const rawLine of String(stdout ?? '').split(/\r?\n/)) {
+    const marker = /^(?:FILE|RAW|URLFILE):(.*)$/.exec(rawLine)
+    const value = marker ? marker[1] : rawLine
+    const target = candidateFromLine(value, path)
+    if (target === null) continue
+    const key = `${target.port}:${target.token}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    candidates.push(target)
+  }
+  return candidates
 }
 
 export async function resolveAttachWeb(ctx: Store & RemoteDeps, runtime: HostRuntime): Promise<AttachedWebTarget> {
@@ -82,6 +191,10 @@ export async function resolveAttachWeb(ctx: Store & RemoteDeps, runtime: HostRun
         'reason=token-missing',
       )
     }
+    const tokenStatus = await remoteHttpTokenStatus(ssh, port, token, { timeoutSec: 5 })
+    if (isTokenRejectedStatus(tokenStatus)) {
+      throwAttachTokenRejected({ status: tokenStatus, source: 'url', port })
+    }
     return { port, token, source: 'url', urlHost: host }
   }
   if (mode === 'log') {
@@ -96,7 +209,7 @@ export async function resolveAttachWeb(ctx: Store & RemoteDeps, runtime: HostRun
     const path = attachLogPath(runtime)
     let output = ''
     try {
-      const result = await ssh.exec(`grep 'dsh web:' ${shellQuote(path)} 2>/dev/null | tail -n 1 || true`, {
+      const result = await ssh.exec(buildAttachLogReadCommand(path), {
         timeoutMs: 15_000,
       })
       output = String(result?.stdout ?? '')
@@ -107,36 +220,34 @@ export async function resolveAttachWeb(ctx: Store & RemoteDeps, runtime: HostRun
         `reason=log-read-failed path=${path} cause=${messageOf(error)}`,
       )
     }
-    const line = parseWebLine(output)
-    if (!line) {
+    const sidecar = `${path.slice(0, path.lastIndexOf('/') + 1)}dsh-web.url`
+    const candidates = parseAttachCandidates(output, path)
+    if (candidates.length === 0) {
+      const logPathMention = path === sidecar ? sidecar : `${path} 或同目录的 dsh-web.url`
+      const enMention = path === sidecar ? sidecar : `${path} or the sibling dsh-web.url`
       failAttach(
-        `远端日志 ${path} 中没有找到可用的 'dsh web:' 启动地址行。`,
-        `No usable 'dsh web:' launch line was found in the remote log ${path}.`,
+        `远端日志 ${logPathMention} 中没有找到可用的 'dsh web:' 启动地址行或 token URL。`,
+        `No usable 'dsh web:' launch line or token URL was found in ${enMention}.`,
         `reason=log-line-missing path=${path}`,
       )
     }
-    if (!isLoopbackHost(line.host)) {
-      failAttach(
-        `远端日志里的地址不是回环地址（${line.host}），无法安全地经 SSH 隧道访问。`,
-        `The remote log advertised a non-loopback host (${line.host}); it cannot be reached safely through the SSH tunnel.`,
-        'reason=log-non-loopback',
-      )
+    let unvalidated: AttachedWebTarget | null = null
+    const rejected: number[] = []
+    for (const candidate of candidates) {
+      const status = await remoteHttpTokenStatus(ssh, candidate.port, candidate.token, { timeoutSec: 5 })
+      if (isTokenAcceptedStatus(status)) return candidate
+      if (isTokenRejectedStatus(status)) {
+        rejected.push(status)
+        continue
+      }
+      if (unvalidated === null) unvalidated = candidate
     }
-    if (!isPid(line.port) || line.port > 65535) {
-      failAttach(
-        '远端日志里的 dsh web: 行没有合法端口。',
-        'The dsh web: line in the remote log has no valid port.',
-        'reason=log-port',
-      )
-    }
-    if (!line.token) {
-      failAttach(
-        `远端日志 ${path} 中的地址不含 launch token，无法完成远端界面鉴权。`,
-        `The address in the remote log ${path} carries no launch token, so the remote UI cannot be authenticated.`,
-        'reason=token-missing',
-      )
-    }
-    return { port: line.port, token: line.token, source: 'log', urlHost: line.host }
+    if (unvalidated !== null) return unvalidated
+    throwAttachTokenRejected({
+      status: rejected[0] ?? null,
+      source: 'log',
+      port: candidates[0]?.port ?? null,
+    })
   }
   failAttach(
     '只有 url 或 log 附着模式才能解析已有远端 DSH。',

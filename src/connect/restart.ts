@@ -21,6 +21,7 @@ import { PATCHED_CARRIER_NOTE, resolveForeignConflict, type KnownProcess } from 
 import type { AcceptedResult } from './links.js'
 import { OWNERSHIP_OPTIONS, proveOwnership, rememberLaunched } from './ownership.js'
 import { readRegistryQuietly } from './registry.js'
+import { DSH_WEB_COMPAT_PORT, syncDshWebCompat } from '../remote-web/dsh-web-compat.js'
 import { openTunnelFor } from './transport.js'
 import { verifyRemoteUi } from './verify.js'
 
@@ -214,6 +215,16 @@ async function runRestart(ctx: ConnectCtx, runtime: HostRuntime, token: number):
     phase('verifying', 'verifying')
     await verifyRemoteUi(ctx, runtime, webInfo.port, webInfo.token, tunnel.localPort)
     if (!isLinkWorkCurrent(runtime, token)) return
+    if (Number(webInfo.port) === DSH_WEB_COMPAT_PORT) {
+      const compat = await syncDshWebCompat(runtime.ssh, layout, {
+        pid: webInfo.pid,
+        port: webInfo.port,
+        token: webInfo.token,
+        url: webInfo.url,
+      })
+      log(compat.status === 'written' ? 'info' : 'warn', `dsh_web compat: ${compat.message}`)
+      if (!isLinkWorkCurrent(runtime, token)) return
+    }
     if (ctx.settings().saveTokens) await ctx.secrets?.setToken?.(runtime.id, webInfo.token)
     if (!isLinkWorkCurrent(runtime, token)) return
     recordRestart(runtime, {

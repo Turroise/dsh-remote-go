@@ -11,6 +11,7 @@ import { applyManagedNodeFacts, managedNodeVersionFromEngine } from '../node-run
 import type { RemoteFacts } from '../probe.js'
 import { requestHostKey } from '../prompts.js'
 import { registryNamesInstance, registryRecords } from '../remote-web/registry.js'
+import { DSH_WEB_COMPAT_PORT, syncDshWebCompat } from '../remote-web/dsh-web-compat.js'
 import { commandMatchesProfile } from '../remote-web/resolve.js'
 import type { AdoptedRemoteWeb } from '../remote-web/resolve.js'
 import type { StartedRemoteWeb } from '../remote-web/start.js'
@@ -438,6 +439,16 @@ async function connectPipeline(ctx: ConnectCtx, runtime: HostRuntime): Promise<v
     phase('verifying', 'verifying')
     await verifyRemoteUi(ctx, runtime, webInfo.port, webInfo.token, tunnel.localPort)
     gate()
+    if (attachMode === 'launch' && Number(webInfo.port) === DSH_WEB_COMPAT_PORT) {
+      const compat = await syncDshWebCompat(runtime.ssh, layout, {
+        pid: webInfo.pid,
+        port: webInfo.port,
+        token: webInfo.token,
+        url: webInfo.url,
+      })
+      log(compat.status === 'written' ? 'info' : 'warn', `dsh_web compat: ${compat.message}`)
+      gate()
+    }
     // The remote UI is reachable both ways (desktop guest and same-origin proxy): the exchange proves the launch token.
     runtime.remote.uiReady = true
     await ctx.store.patchHost(runtime.id, { lastOpenedAt: nowIso() })

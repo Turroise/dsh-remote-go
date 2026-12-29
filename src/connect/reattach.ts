@@ -7,6 +7,7 @@ import type { HostRuntime } from '../host-runtime.js'
 import { layoutForRuntime } from '../layout.js'
 import { openPortMappings } from '../port-map.js'
 import { buildRunRegistryRecord } from '../remote-web/registry.js'
+import { DSH_WEB_COMPAT_PORT, syncDshWebCompat } from '../remote-web/dsh-web-compat.js'
 import { attachModeOf } from '../settings.js'
 import type { ResolvedRemoteWeb } from '../remote-web/resolve.js'
 import { dispatch, scopeFactsFor } from '../runtime/dispatch.js'
@@ -164,6 +165,16 @@ async function runReattach(ctx: ConnectCtx, runtime: HostRuntime, info: Reattach
     phase('verifying', 'verifying')
     await verifyRemoteUi(ctx, runtime, resolved.port, resolved.token, tunnel.localPort)
     if (!isLinkWorkCurrent(runtime, token)) return
+    if (Number(resolved.port) === DSH_WEB_COMPAT_PORT) {
+      const compat = await syncDshWebCompat(runtime.ssh, layout, {
+        pid: resolved.pid,
+        port: resolved.port,
+        token: resolved.token,
+        url: resolved.url,
+      })
+      log(compat.status === 'written' ? 'info' : 'warn', `dsh_web compat: ${compat.message}`)
+      if (!isLinkWorkCurrent(runtime, token)) return
+    }
     if (ctx.settings().saveTokens) await ctx.secrets?.setToken?.(runtime.id, resolved.token)
     if (!isLinkWorkCurrent(runtime, token)) return
     // The re-attached instance is now the one this connection is bound to: it stays out of

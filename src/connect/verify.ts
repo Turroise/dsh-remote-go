@@ -3,8 +3,10 @@ import { TUNNEL_PROBE_TIMEOUT_MS } from '../constants.js'
 import type { HostState, RemoteDeps, Reporter } from '../context.js'
 import { errors } from '../errors.js'
 import type { HostRuntime } from '../host-runtime.js'
-import { isTunnelProbeTimeout, type ExchangeResult } from '../remote-proc.js'
+import { isTokenRejectedStatus, isTunnelProbeTimeout, type ExchangeResult } from '../remote-proc.js'
+import { attachModeOf } from '../settings.js'
 import { isPid, messageOf } from '../util.js'
+import { throwAttachTokenRejected } from './attach-web.js'
 import { assertStillWanted, assertTransportOpen } from './guards.js'
 
 export async function verifyRemoteUi(
@@ -41,6 +43,16 @@ export async function verifyRemoteUi(
   }
   runtime.exchange = exchange
   if (!exchange.ok) {
+    if (attachModeOf(runtime.entry) !== 'launch') {
+      const rejectedStatus = isTokenRejectedStatus(exchange.firstStatus)
+        ? exchange.firstStatus
+        : isTokenRejectedStatus(exchange.status)
+          ? exchange.status
+          : null
+      if (rejectedStatus !== null) {
+        throwAttachTokenRejected({ status: rejectedStatus, source: attachModeOf(runtime.entry), port })
+      }
+    }
     throw errors.remoteUiUnreachable({
       zh: `本地隧道完成了 token 交换，但远端界面返回 HTTP ${exchange.status}（首次状态 ${exchange.firstStatus}）。`,
       en: `The tunnel exchanged the token but the remote UI answered HTTP ${exchange.status} (first ${exchange.firstStatus}).`,

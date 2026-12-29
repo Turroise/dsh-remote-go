@@ -14,6 +14,7 @@
 - **远端端口映射到 Windows 本地回环**：每台主机可配置多条「远端端口 → Windows 本地端口」映射（本地端口填 `0` 自动分配）。连接时复用现有 SSH 连接建立隧道并在 `127.0.0.1` 监听，连接期间保持、断开时清理、重连后恢复；绑定失败以 `port-map-failed` 明确报出远端端口、本地端口与原因。状态、连接日志与主机卡片会显示配置与实际映射关系；未配置映射时保持原有行为不变。
 - **附着已有远端 DSH web**：主机可选择 `url` 或 `log` 附着模式，直接复用已在运行的远端 DSH web，不再启动第二个实例、不终止已有实例。`url` 提供启动地址（`http://127.0.0.1:<端口>/?token=...`），`log` 从指定远端日志文件读取最后一条 `dsh web:` 启动行；其中 token 只保存在 DSH 凭据存储或本次内存中，日志、状态与客户端存储只暴露脱敏后的 URL。附着主机复用现有 Host/Origin 校验与同源代理，不提供重启/关闭其远端进程的操作。
 - **远端 DSH 受管启动端口可配置**：主机新增 `remotePort`（默认仍为 `0` 随机端口）；设置后以 `--port <remotePort>` 启动，并兼容接管、重启、关闭与端口检测。
+- **兼容 `dsh_web` 启动封装与 `dsh_web status`**：附着模式支持读取 `~/.dsh/run/dsh-web.url`（直接填作日志路径，或放在 `dsh-web.log` 同目录自动读取）、`~/.dsh/run/dsh-web.log` 中的 token URL 以及用户提供的 launch URL；候选 token 先经远端 HTTP `/?token=` 探活，401/403 会以明确的「token 已过期/请重新获取当前 launch URL」错误（`attach-failed`）结束，且附着流程绝不停止/重启远端 DSH，也不改写 `dsh_web` 的 URL/日志/脚本或 tmux 会话。当本插件自行在 3080 启动远端 DSH 时，验证通过后以临时文件 + `mv` 原子写入 `~/.dsh/run/dsh-web.url`（`0600`）、保留旧内容追加当前 URL 到 `~/.dsh/run/dsh-web.log` 并写 `0600` 所有权标记；若现有 URL 探活有效且属于不同实例则跳过不覆盖，仅在旧 token 已被 401/403 拒绝时替换，确认停止自己启动的实例且标记 pid/URL 仍匹配才清理 URL 文件。无 tmux 时 `dsh_web status` 仍会显示 `state: NOT RUNNING`（退出码 1），但会打印可用的 `url:` 行与 `http: 303 OK`；`dsh_web url` 仍要求 tmux，手机端可通过 `dsh_web status | grep '^url:'` 取 URL。
 
 ### 变更
 

@@ -1,7 +1,7 @@
 /** Remote process and reachability primitives: find, stop and probe DSH processes on the remote, plus the one HTTP round-trip that proves the remote UI answers. */
 import http from 'node:http'
 import { REMOTE_OWNED_ENV, TUNNEL_PROBE_TIMEOUT_MS } from './constants.js'
-import { isPid, messageOf } from './util.js'
+import { isPid, messageOf, shellQuote } from './util.js'
 import type { SshPort } from './ssh-port.js'
 
 export interface RemoteProcessRef {
@@ -21,6 +21,15 @@ export type ProcessIdentity =
 /** A listener answering 200, 302 or 401 is up: 401 without the launch cookie still proves it serves. */
 export function isUiUp(status: number | null): boolean {
   return status === 200 || status === 302 || status === 401
+}
+
+/** DSH's token login answers with a redirect (303/302) or 200; dsh_web treats the same set as token accepted. */
+export function isTokenAcceptedStatus(status: number | null): boolean {
+  return status === 200 || status === 301 || status === 302 || status === 303 || status === 307 || status === 308
+}
+
+export function isTokenRejectedStatus(status: number | null): boolean {
+  return status === 401 || status === 403
 }
 
 export function buildForeignDshCommand(ignorePids: unknown[] = []): string {
@@ -229,6 +238,30 @@ export async function remoteHttpStatus(
   // widen it (issue #103). Clamped so a caller cannot ask for an effectively unbounded curl.
   const timeoutSec = Math.min(60, Math.max(1, Math.round(Number(options.timeoutSec) || 5)))
   const script = `URL="http://127.0.0.1:${port}/"
+if command -v curl >/dev/null 2>&1; then curl -s -o /dev/null -w '%{http_code}' --max-time ${timeoutSec} "$URL" 2>/dev/null || true
+elif command -v wget >/dev/null 2>&1; then wget -S -O /dev/null --max-time ${timeoutSec} "$URL" 2>&1 | sed -n 's/.*HTTP\\/[0-9.]* \\([0-9][0-9][0-9]\\).*/\\1/p' | head -n 1; fi
+`
+  try {
+    const result = await ssh.exec(script, { timeoutMs: timeoutSec * 1000 + 10_000 })
+    const code = Number(String(result.stdout ?? '').trim())
+    return Number.isInteger(code) && code > 0 ? code : null
+  } catch {
+    return null
+  }
+}
+
+/** Probe a launch token against the remote loopback DSH without creating a tunnel: 3xx/200 = accepted, 401/403 = rejected.
+ * The URL is passed to curl/wget over the SSH command only; it is never returned, logged, or put in a diagnostic. */
+export async function remoteHttpTokenStatus(
+  ssh: SshPort,
+  port: number,
+  token: string,
+  options: { timeoutSec?: number } = {},
+): Promise<number | null> {
+  if (!isPid(port) || port > 65535 || typeof token !== 'string' || token === '') return null
+  const timeoutSec = Math.min(60, Math.max(1, Math.round(Number(options.timeoutSec) || 5)))
+  const url = `http://127.0.0.1:${port}/?token=${encodeURIComponent(token)}`
+  const script = `URL=${shellQuote(url)}
 if command -v curl >/dev/null 2>&1; then curl -s -o /dev/null -w '%{http_code}' --max-time ${timeoutSec} "$URL" 2>/dev/null || true
 elif command -v wget >/dev/null 2>&1; then wget -S -O /dev/null --max-time ${timeoutSec} "$URL" 2>&1 | sed -n 's/.*HTTP\\/[0-9.]* \\([0-9][0-9][0-9]\\).*/\\1/p' | head -n 1; fi
 `
