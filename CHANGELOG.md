@@ -14,10 +14,13 @@
 - **远端端口映射到 Windows 本地回环**：每台主机可配置多条「远端端口 → Windows 本地端口」映射（本地端口填 `0` 自动分配）。连接时复用现有 SSH 连接建立隧道并在 `127.0.0.1` 监听，连接期间保持、断开时清理、重连后恢复；绑定失败以 `port-map-failed` 明确报出远端端口、本地端口与原因。状态、连接日志与主机卡片会显示配置与实际映射关系；未配置映射时保持原有行为不变。
 - **附着已有远端 DSH web**：主机可选择 `url` 或 `log` 附着模式，直接复用已在运行的远端 DSH web，不再启动第二个实例、不终止已有实例。`url` 提供启动地址（`http://127.0.0.1:<端口>/?token=...`），`log` 从指定远端日志文件读取最后一条 `dsh web:` 启动行；其中 token 只保存在 DSH 凭据存储或本次内存中，日志、状态与客户端存储只暴露脱敏后的 URL。附着主机复用现有 Host/Origin 校验与同源代理，不提供重启/关闭其远端进程的操作。
 - **远端 DSH 受管启动端口可配置**：主机新增 `remotePort`（默认仍为 `0` 随机端口）；设置后以 `--port <remotePort>` 启动，并兼容接管、重启、关闭与端口检测。
+- **Windows 整窗接管的原生顶栏布局**：Windows 桌面端接管远端 DSH 时，远端对话区的顶栏抬入窗口标题带，与本地原生 DSH 的单行顶栏一致（全屏时保留远端原生布局）；可拖拽区域按远端侧栏与顶栏控件位置自动避让，不遮挡窗口按钮、标题栏菜单和远端工具栏。
+- **远端外链与系统通知由 Windows 侧接管**：远端页面里的 HTTP(S) 外链（捕获阶段的普通左键点击、`window.open` / `target=_blank` 以及桌面壳拒绝的新窗口请求）统一交给 Windows 默认浏览器打开；同源路由、修饰键点击、下载控件与登录空白弹窗保持原样，不安全 URL 或本地浏览器不可用时显示可见提示。远端页面的 Web Notification（含 Service Worker 通知）经能力桥交由 Windows 本机发送系统 Toast；非 Windows Host 或系统 Toast 不可用时拒绝通知权限并优雅降级，不影响页面其余功能。
 
 ### 变更
 
 - `HostView` 新增 `remotePort`、`portMappings`、`portMaps`、`attachMode`、`attachUrl`、`attachLogPath`、`attachTokenSaved` 字段，`API_VERSION` 升到 `2.15`（只增字段，新增错误码 `port-map-failed` / `attach-failed`）。
+- 新增 `POST /notifications`（能力探测与 Windows 系统 Toast 投递，1.5 秒内相同文案去重）；`API_VERSION` 升到 `2.16`（只增接口，不改变既有字段与行为）。
 
 ## [0.5.0] - 2026-12-28
 
